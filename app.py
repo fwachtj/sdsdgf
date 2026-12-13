@@ -1,5 +1,5 @@
 """
-Bot de Discord para Vercel: publica fotos en un canal específico.
+Bot de Discord para Vercel: publica fotos en el canal que se indica en cada comando (opción canal_id).
 
 Vercel ejecuta funciones que se encienden y apagan, así que no puede mantener la conexión
 permanente que usaba bot.py. Este proyecto usa en su lugar el modelo HTTP de Discord:
@@ -9,15 +9,18 @@ permanente que usaba bot.py. Este proyecto usa en su lugar el modelo HTTP de Dis
 
 Cómo pide las fotos /enviar_foto: con este modelo el bot no puede quedarse "esperando" mensajes
 en el chat, así que usa un formulario de Discord con subida de archivos:
-  1. El comando responde con un embed (solo lo ve quien lo usó) que pide las fotos y trae un botón.
+  1. El comando (que pide el canal_id) responde con un embed (solo lo ve quien lo usó) con un botón.
   2. El botón abre un formulario donde se adjuntan hasta 10 imágenes y un texto opcional.
-  3. Al enviarlo, el bot publica las fotos en CHANNEL_ID y actualiza el mismo embed con el resultado.
+  3. Al enviarlo, el bot publica las fotos en ese canal y actualiza el mismo embed con el resultado.
+El ID del canal pasa de un paso al siguiente dentro del custom_id del botón y del formulario
+("subir_fotos:123456789012345678"), porque Vercel no guarda nada entre una petición y otra.
 
 Variables de entorno (Vercel -> Settings -> Environment Variables):
   DISCORD_PUBLIC_KEY  Public Key de tu aplicación (Developer Portal -> General Information)
   DISCORD_TOKEN       Token del bot
-  CHANNEL_ID          ID del canal donde se publican las fotos
   CRON_SECRET         Texto aleatorio (16+ caracteres, solo letras y números) que protege /api/cron
+  CHANNEL_ID          (opcional) ID del canal de la foto automática de /api/cron. Los comandos no la usan;
+                      el cron sí la necesita porque ahí nadie escribe un comando que pida el canal.
 """
 
 import hmac
@@ -25,6 +28,7 @@ import json
 import mimetypes
 import os
 import random
+import re
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -54,8 +58,9 @@ PONG, CHANNEL_MESSAGE, UPDATE_MESSAGE, MODAL = 1, 4, 7, 9
 # Tipos de componente
 ACTION_ROW, BUTTON, TEXT_INPUT, LABEL, FILE_UPLOAD = 1, 2, 4, 18, 19
 
-UPLOAD_BUTTON = "subir_fotos"  # custom_id del botón del embed
-UPLOAD_MODAL = "formulario_fotos"  # custom_id del formulario
+UPLOAD_BUTTON = "subir_fotos"  # custom_id del botón del embed (le sigue ":" y el ID del canal)
+UPLOAD_MODAL = "formulario_fotos"  # custom_id del formulario (le sigue ":" y el ID del canal)
+CHANNEL_ID_PATTERN = re.compile(r"<#([0-9]{17,20})>|([0-9]{17,20})")  # el ID a secas o una mención <#ID>
 BLURPLE, GREEN, RED = 0x5865F2, 0x57F287, 0xED4245  # colores del embed
 
 
@@ -101,24 +106,43 @@ def discord_error(r: requests.Response) -> BotError:
     # 40005 = petición demasiado grande, 50045 = archivo más grande de lo permitido
     if r.status_code == 413 or body.get("code") in (40005, 50045):
         return BotError("Las fotos pesan demasiado para este servidor. Prueba con menos fotos o más livianas.")
+    # 50008 = el canal no admite mensajes (por ejemplo, el ID es de una categoría)
+    if body.get("code") == 50008:
+        return BotError("Ese canal no admite mensajes (¿es el ID de una categoría?). Usa el ID de un canal de texto.")
     messages = {
         401: "El token del bot no es válido (revisa DISCORD_TOKEN).",
         403: "El bot no puede publicar en ese canal. Revisa que esté en el servidor y que tenga "
         "permiso para ver el canal, enviar mensajes, adjuntar archivos e insertar enlaces.",
-        404: "No encuentro el canal (revisa CHANNEL_ID).",
+        404: "No encuentro ese canal. Revisa el ID y que el bot esté en ese servidor.",
         429: "Discord está limitando los envíos. Inténtalo de nuevo en unos segundos.",
     }
     return BotError(messages.get(r.status_code, f"Discord respondió {r.status_code}: {body.get('message', '')}"))
 
 
 def ensure_configured() -> None:
-    if not env("DISCORD_TOKEN") or not env("CHANNEL_ID"):
-        raise BotError("Faltan las variables DISCORD_TOKEN o CHANNEL_ID en Vercel.")
+    if not env("DISCORD_TOKEN"):
+        raise BotError("Falta la variable DISCORD_TOKEN en Vercel.")
 
 
-def post_to_channel(content=None, embed=None, files=None) -> None:
-    """Publica un mensaje en el canal destino. `files` es una lista de tuplas (nombre, bytes, tipo)."""
+def parse_channel_id(value) -> str:
+    """Saca el ID del canal de lo que se escribió en el comando: el ID a secas o una mención <#ID>.
+
+    Solo pasan dígitos, porque el ID se pega en la URL de Discord.
+    """
+    match = CHANNEL_ID_PATTERN.fullmatch(str(value or "").strip())
+    if not match:
+        raise BotError(
+            "El ID del canal no es válido: son solo números (17 a 20 dígitos). Para copiarlo activa el Modo "
+            "desarrollador (Ajustes → Avanzado), haz clic derecho en el canal (en el móvil, mantenlo pulsado) "
+            "y elige «Copiar ID del canal»."
+        )
+    return match.group(1) or match.group(2)
+
+
+def post_to_channel(channel_id, content=None, embed=None, files=None) -> None:
+    """Publica un mensaje en el canal indicado. `files` es una lista de tuplas (nombre, bytes, tipo)."""
     ensure_configured()
+    channel_id = parse_channel_id(channel_id)
 
     # allowed_mentions vacío: el texto que escribe quien usa el bot nunca menciona a nadie (@everyone, roles...)
     payload = {"allowed_mentions": {"parse": []}}
@@ -127,7 +151,7 @@ def post_to_channel(content=None, embed=None, files=None) -> None:
     if embed:
         payload["embeds"] = [embed]
 
-    url = f"{DISCORD_API}/channels/{env('CHANNEL_ID')}/messages"
+    url = f"{DISCORD_API}/channels/{channel_id}/messages"
     headers = {"Authorization": f"Bot {env('DISCORD_TOKEN')}", "User-Agent": USER_AGENT}
     try:
         if files:
@@ -151,8 +175,8 @@ def post_to_channel(content=None, embed=None, files=None) -> None:
 # --------------------------------------------------------------------------------------
 
 
-def panel(title: str, text: str, color: int, button: str = "Subir fotos", footer: str = "") -> dict:
-    """Mensaje con un embed y el botón que abre el formulario de subida."""
+def panel(title: str, text: str, color: int, channel_id: str, button: str = "Subir fotos", footer: str = "") -> dict:
+    """Mensaje con un embed y el botón que abre el formulario de subida (el ID del canal viaja en su custom_id)."""
     embed = {"title": title, "description": text, "color": color}
     if footer:
         embed["footer"] = {"text": footer}
@@ -165,7 +189,7 @@ def panel(title: str, text: str, color: int, button: str = "Subir fotos", footer
                     {
                         "type": BUTTON,
                         "style": 1,  # azul (primary)
-                        "custom_id": UPLOAD_BUTTON,
+                        "custom_id": f"{UPLOAD_BUTTON}:{channel_id}",
                         "label": button,
                         "emoji": {"name": "📸"},
                     }
@@ -175,23 +199,24 @@ def panel(title: str, text: str, color: int, button: str = "Subir fotos", footer
     }
 
 
-def intro_panel() -> dict:
+def intro_panel(channel_id: str) -> dict:
     """El embed que pide las fotos (es lo primero que se ve al usar /enviar_foto)."""
     return panel(
         "📸 Subir fotos",
         "Pulsa **Subir fotos** y adjunta tus imágenes en el formulario que se abre.\n"
-        f"Se publicarán en <#{env('CHANNEL_ID')}>.",
+        f"Se publicarán en <#{channel_id}>.",
         BLURPLE,
+        channel_id,
         footer=f"Hasta {MAX_PHOTOS} fotos por envío · PNG, JPG, GIF o WEBP · máx. {MAX_IMAGE_BYTES // MB} MB cada una",
     )
 
 
-def upload_modal() -> dict:
+def upload_modal(channel_id: str) -> dict:
     """El formulario con el campo para adjuntar las fotos y un mensaje opcional."""
     return {
         "type": MODAL,
         "data": {
-            "custom_id": UPLOAD_MODAL,
+            "custom_id": f"{UPLOAD_MODAL}:{channel_id}",
             "title": "Subir fotos",
             "components": [
                 {
@@ -294,15 +319,22 @@ def expired_reply() -> dict:
 # --------------------------------------------------------------------------------------
 
 
-def run_command(name: str, options: dict) -> None:
+def channel_option(options: dict) -> str:
+    """El ID del canal que se escribió en el comando (opción `canal_id`)."""
+    if "canal_id" not in options:
+        raise BotError("Falta el ID del canal. Si el comando no te lo pide, vuelve a ejecutar register_commands.py.")
+    return parse_channel_id(options["canal_id"])
+
+
+def run_command(name: str, channel_id: str, options: dict) -> None:
     if name == "foto":
-        post_to_channel(files=[photo_file(random_photo())])
+        post_to_channel(channel_id, files=[photo_file(random_photo())])
 
     elif name == "foto_url":
         url = options["url"]
         if not url.startswith(("http://", "https://")):
             raise BotError("El enlace debe empezar con http:// o https://")
-        post_to_channel(content=options.get("mensaje"), embed={"image": {"url": url}})
+        post_to_channel(channel_id, content=options.get("mensaje"), embed={"image": {"url": url}})
 
     else:
         raise BotError("Comando desconocido. Vuelve a ejecutar register_commands.py.")
@@ -313,39 +345,56 @@ def on_command(interaction: dict) -> dict:
     data = interaction["data"]
     options = {o["name"]: o["value"] for o in data.get("options", [])}
     try:
+        channel_id = channel_option(options)
         if data["name"] == "enviar_foto":
             ensure_configured()
-            return {"type": CHANNEL_MESSAGE, "data": {**intro_panel(), "flags": EPHEMERAL}}
-        run_command(data["name"], options)
-        text = f"✅ Enviado a <#{env('CHANNEL_ID')}>"
+            return {"type": CHANNEL_MESSAGE, "data": {**intro_panel(channel_id), "flags": EPHEMERAL}}
+        run_command(data["name"], channel_id, options)
+        text = f"✅ Enviado a <#{channel_id}>"
     except BotError as e:
         text = f"❌ {e}"
     return {"type": CHANNEL_MESSAGE, "data": {"content": text, "flags": EPHEMERAL}}
 
 
+def channel_from_custom_id(interaction: dict, expected: str):
+    """El ID del canal guardado en el custom_id ("nombre:ID"), o None si no es el botón/formulario esperado.
+
+    Los botones de mensajes viejos (de antes de que el comando pidiera el canal) no traen ID: cuentan como caducados.
+    """
+    name, _, channel_id = interaction["data"]["custom_id"].partition(":")
+    if name != expected:
+        return None
+    try:
+        return parse_channel_id(channel_id)
+    except BotError:
+        return None
+
+
 def on_component(interaction: dict) -> dict:
     """El botón del embed: abre el formulario para adjuntar las fotos."""
-    if interaction["data"]["custom_id"] != UPLOAD_BUTTON:
+    channel_id = channel_from_custom_id(interaction, UPLOAD_BUTTON)
+    if channel_id is None:
         return expired_reply()
-    return upload_modal()
+    return upload_modal(channel_id)
 
 
 def on_modal(interaction: dict) -> dict:
     """El formulario enviado: publica las fotos y actualiza el embed con el resultado."""
-    data = interaction["data"]
-    if data["custom_id"] != UPLOAD_MODAL:
+    channel_id = channel_from_custom_id(interaction, UPLOAD_MODAL)
+    if channel_id is None:
         return expired_reply()
+    data = interaction["data"]
     try:
         fields = modal_fields(data.get("components", []))
         photos = collect_photos(fields, data.get("resolved", {}))
         message = (fields.get("mensaje", {}).get("value") or "").strip()
-        post_to_channel(content=message or None, files=download_photos(photos))
+        post_to_channel(channel_id, content=message or None, files=download_photos(photos))
     except BotError as e:
-        result = panel("❌ No se pudo enviar", str(e), RED, button="Intentar de nuevo")
+        result = panel("❌ No se pudo enviar", str(e), RED, channel_id, button="Intentar de nuevo")
     else:
         n = len(photos)
         done = "Se publicó **1** foto" if n == 1 else f"Se publicaron **{n}** fotos"
-        result = panel("✅ ¡Listo!", f"{done} en <#{env('CHANNEL_ID')}>.", GREEN, button="Subir más fotos")
+        result = panel("✅ ¡Listo!", f"{done} en <#{channel_id}>.", GREEN, channel_id, button="Subir más fotos")
     return {"type": UPDATE_MESSAGE, "data": result}
 
 
@@ -384,8 +433,11 @@ def cron():
     if not secret or not hmac.compare_digest(sent.encode(), f"Bearer {secret}".encode()):
         return jsonify(ok=False, error="unauthorized"), 401
     try:
+        channel_id = env("CHANNEL_ID")  # aquí nadie escribe un comando, así que el canal viene de esta variable
+        if not channel_id:
+            raise BotError("Falta la variable CHANNEL_ID: la foto automática la necesita para saber dónde publicar.")
         photo = random_photo()
-        post_to_channel(files=[photo_file(photo)])
+        post_to_channel(channel_id, files=[photo_file(photo)])
     except BotError as e:
         return jsonify(ok=False, error=str(e)), 500
     return jsonify(ok=True, photo=photo.name)
