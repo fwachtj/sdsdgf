@@ -19,21 +19,36 @@ STRING = 3
 # mensajes" (8192). Se puede cambiar en Ajustes del servidor -> Integraciones.
 COMMON = {"contexts": [0], "default_member_permissions": str(1 << 13)}
 
+# Todos los comandos piden el canal donde se publicará. Es texto y no un número porque un ID de Discord
+# es más grande de lo que admite una opción numérica. Un ID tiene 17-20 dígitos; el máximo de 23 deja
+# pasar también una mención <#ID>.
+CANAL_ID = {
+    "type": STRING,
+    "name": "canal_id",
+    "description": "ID del canal donde se publicará (Modo desarrollador → Copiar ID del canal)",
+    "required": True,
+    "min_length": 17,
+    "max_length": 23,
+}
+
 COMMANDS = [
     {
         "name": "foto",
-        "description": "Publica una foto de la carpeta en el canal configurado",
+        "description": "Publica una foto de la carpeta en el canal que indiques",
+        "options": [CANAL_ID],
         **COMMON,
     },
     {
         "name": "enviar_foto",
-        "description": "Te pide las fotos y las publica en el canal configurado",
+        "description": "Te pide las fotos y las publica en el canal que indiques",
+        "options": [CANAL_ID],
         **COMMON,
     },
     {
         "name": "foto_url",
-        "description": "Publica en el canal configurado una imagen desde un enlace",
+        "description": "Publica en el canal que indiques una imagen desde un enlace",
         "options": [
+            CANAL_ID,
             {"type": STRING, "name": "url", "description": "Enlace directo a la imagen (https://...)", "required": True},
             {"type": STRING, "name": "mensaje", "description": "Texto opcional para acompañarla"},
         ],
