@@ -1,0 +1,2 @@
+Pon aquí tus fotos (png, jpg, jpeg, gif o webp) y vuelve a desplegar el proyecto en Vercel.
+Puedes borrar ejemplo.png cuando ya tengas las tuyas.
